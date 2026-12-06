@@ -1,0 +1,634 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  prepare:
+    name: Verify Version Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      is_release: ${{ steps.meta.outputs.is_release }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Validate Cargo.toml, pyproject.toml, and tag version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          with Path("Cargo.toml").open("rb") as f:
+              cargo_ver = tomllib.load(f)["workspace"]["package"]["version"]
+          with Path("pyproject.toml").open("rb") as f:
+              py_ver = tomllib.load(f)["project"]["version"]
+
+          def semver_to_pep440(v: str) -> str:
+              m = re.fullmatch(r"(\d+\.\d+\.\d+)-(alpha|a|beta|b|rc)\.?(\d+)", v)
+              if not m:
+                  return v
+              base, pre, num = m.groups()
+              mapping = {"alpha": "a", "a": "a", "beta": "b", "b": "b", "rc": "rc"}
+              return f"{base}{mapping[pre]}{num}"
+
+          if py_ver not in {cargo_ver, semver_to_pep440(cargo_ver)}:
+              sys.exit(
+                  f"Version mismatch: Cargo.toml={cargo_ver!r} vs pyproject.toml={py_ver!r}"
+              )
+
+          ref = os.environ.get("GITHUB_REF", "")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          is_release = ref.startswith("refs/tags/v")
+
+          if is_release:
+              tag_ver = ref_name.removeprefix("v")
+              if tag_ver != cargo_ver:
+                  sys.exit(
+                      f"Tag mismatch: tag={ref_name!r} (expected 'v{cargo_ver}') "
+                      f"does not match Cargo.toml version {cargo_ver!r}"
+                  )
+
+          prerelease = "-" in cargo_ver
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={cargo_ver}\n")
+              out.write(f"is_release={'true' if is_release else 'false'}\n")
+              out.write(f"prerelease={'true' if prerelease else 'false'}\n")
+
+          print(
+              f"Validated version={cargo_ver} (pyproject={py_ver}, "
+              f"is_release={is_release}, prerelease={prerelease})"
+          )
+          PY
+
+  wheels-linux:
+    name: Build Wheels (Linux ${{ matrix.platform.target }})
+    needs: prepare
+    runs-on: ${{ matrix.platform.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - runner: ubuntu-22.04
+            target: x86_64
+          - runner: ubuntu-22.04-arm
+            target: aarch64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Build manylinux_2_28 wheels (Python 3.11-3.14)
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.platform.target }}
+          manylinux: "2_28"
+          args: --release --strip --locked --out dist -i python3.11 -i python3.12 -i python3.13 -i python3.14
+
+      - name: Set up Python 3.13 for smoke test
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Verify built Linux wheels
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          ls -lh dist/
+          for py in cp311 cp312 cp313 cp314; do
+            compgen -G "dist/*-${py}-*.whl" >/dev/null || { echo "Missing wheel for ${py}"; exit 1; }
+          done
+          python -m venv /tmp/smoke-venv
+          /tmp/smoke-venv/bin/pip install --no-deps dist/*-cp313-*.whl
+          /tmp/smoke-venv/bin/python - <<'PY'
+          import os
+          import photon_crasher as pc
+
+          expected = os.environ["EXPECTED_VERSION"]
+          assert pc.__version__ == expected, f"{pc.__version__} != {expected}"
+          report = pc.inspect_architecture(pc.PhotonConfig.photon_600m(), 2048)
+          assert report.meta_context_length == 16
+          model = pc.VanillaModel(pc.VanillaConfig.tiny(), dtype="f32", device="cpu", seed=42)
+          gen = model.generate([1, 2, 3, 4], max_new_tokens=4, temperature=0.0, seed=42)
+          assert len(gen.generated_tokens) == 4
+          print("Linux wheel smoke OK:", pc.__version__)
+          PY
+
+      - name: Upload Linux wheels
+        uses: actions/upload-artifact@v6
+        with:
+          name: wheels-linux-${{ matrix.platform.target }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  wheels-macos:
+    name: Build Wheels (macOS ${{ matrix.platform.target }} py${{ matrix.python-version }})
+    needs: prepare
+    runs-on: ${{ matrix.platform.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - runner: macos-latest
+            target: aarch64
+          - runner: macos-15-intel
+            target: x86_64
+        python-version:
+          - "3.11"
+          - "3.12"
+          - "3.13"
+          - "3.14"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: wheel-macos-${{ matrix.platform.target }}
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Build macOS wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.platform.target }}
+          args: --release --strip --locked --out dist -i python
+
+      - name: Verify built macOS wheel
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          ls -lh dist/
+          python -m venv /tmp/smoke-venv
+          /tmp/smoke-venv/bin/pip install --no-deps dist/*.whl
+          /tmp/smoke-venv/bin/python - <<'PY'
+          import os
+          import photon_crasher as pc
+
+          expected = os.environ["EXPECTED_VERSION"]
+          assert pc.__version__ == expected, f"{pc.__version__} != {expected}"
+          report = pc.inspect_architecture(pc.PhotonConfig.photon_600m(), 2048)
+          assert report.meta_context_length == 16
+          model = pc.VanillaModel(pc.VanillaConfig.tiny(), dtype="f32", device="cpu", seed=42)
+          gen = model.generate([1, 2, 3, 4], max_new_tokens=4, temperature=0.0, seed=42)
+          assert len(gen.generated_tokens) == 4
+          print("macOS wheel smoke OK:", pc.__version__)
+          PY
+
+      - name: Upload macOS wheel
+        uses: actions/upload-artifact@v6
+        with:
+          name: wheels-macos-${{ matrix.platform.target }}-py${{ matrix.python-version }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  wheels-windows:
+    name: Build Wheels (Windows ${{ matrix.platform.target }} py${{ matrix.python-version }})
+    needs: prepare
+    runs-on: ${{ matrix.platform.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - runner: windows-latest
+            target: x64
+            python_arch: x64
+        python-version:
+          - "3.11"
+          - "3.12"
+          - "3.13"
+          - "3.14"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: wheel-windows-${{ matrix.platform.target }}
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+          architecture: ${{ matrix.platform.python_arch }}
+
+      - name: Build Windows wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.platform.target }}
+          args: --release --strip --locked --out dist -i python
+
+      - name: Verify built Windows wheel
+        shell: pwsh
+        env:
+          EXPECTED_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          Get-ChildItem dist\
+          $wheel = (Get-ChildItem dist\*.whl | Select-Object -First 1).FullName
+          if (-not $wheel) { throw "No wheel produced in dist\" }
+
+          python -m venv "$env:RUNNER_TEMP\smoke-venv"
+          & "$env:RUNNER_TEMP\smoke-venv\Scripts\pip.exe" install --no-deps $wheel
+          @'
+          import os
+          import photon_crasher as pc
+
+          expected = os.environ["EXPECTED_VERSION"]
+          assert pc.__version__ == expected, f"{pc.__version__} != {expected}"
+          report = pc.inspect_architecture(pc.PhotonConfig.photon_600m(), 2048)
+          assert report.meta_context_length == 16
+          model = pc.VanillaModel(pc.VanillaConfig.tiny(), dtype="f32", device="cpu", seed=42)
+          gen = model.generate([1, 2, 3, 4], max_new_tokens=4, temperature=0.0, seed=42)
+          assert len(gen.generated_tokens) == 4
+          print("Windows wheel smoke OK:", pc.__version__)
+          '@ | & "$env:RUNNER_TEMP\smoke-venv\Scripts\python.exe" -
+
+      - name: Upload Windows wheel
+        uses: actions/upload-artifact@v6
+        with:
+          name: wheels-windows-${{ matrix.platform.target }}-py${{ matrix.python-version }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  sdist:
+    name: Build Python sdist
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Build sdist
+        uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+
+      - name: Upload sdist
+        uses: actions/upload-artifact@v6
+        with:
+          name: python-sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  native-artifacts:
+    name: Build C-ABI & CLI (${{ matrix.target }})
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+            os: linux
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+            os: linux
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+            os: macos
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+            os: macos
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+            os: windows
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: native-${{ matrix.target }}
+
+      - name: Set up Python 3.13 for Windows C-ABI smoke test
+        if: matrix.os == 'windows'
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+          architecture: x64
+
+      - name: Build release C-ABI and CLI (Linux)
+        if: matrix.os == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "${{ matrix.target }}" -p photon-cli
+          cargo rustc --release --locked --target "${{ matrix.target }}" -p photon-ffi --lib -- \
+            -C link-arg=-Wl,-soname,libphoton_ffi.so
+
+      - name: Build release C-ABI and CLI (macOS)
+        if: matrix.os == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "${{ matrix.target }}" -p photon-cli -p photon-ffi
+          install_name_tool -id "@rpath/libphoton_ffi.dylib" \
+            "target/${{ matrix.target }}/release/libphoton_ffi.dylib"
+
+      - name: Build release C-ABI and CLI (Windows)
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --release --locked --target "${{ matrix.target }}" -p photon-cli -p photon-ffi
+
+      - name: Smoke-test and package C-ABI & CLI (Unix)
+        if: matrix.os != 'windows'
+        shell: bash
+        env:
+          VER: ${{ needs.prepare.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          PLATFORM_OS: ${{ matrix.os }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          REL_DIR="target/${TARGET}/release"
+          FFI_NAME="photon-ffi-${VER}-${TARGET}"
+          CLI_NAME="photon-cli-${VER}-${TARGET}"
+          FFI_STAGE="stage/${FFI_NAME}"
+          CLI_STAGE="stage/${CLI_NAME}"
+
+          mkdir -p "${FFI_STAGE}/include" "${FFI_STAGE}/lib/pkgconfig" "${CLI_STAGE}" dist
+
+          # Stage C-ABI SDK
+          cp crates/photon-ffi/include/photon_ffi.h "${FFI_STAGE}/include/"
+          if [ "${PLATFORM_OS}" = "linux" ]; then
+            cp "${REL_DIR}/libphoton_ffi.so" "${FFI_STAGE}/lib/"
+          else
+            cp "${REL_DIR}/libphoton_ffi.dylib" "${FFI_STAGE}/lib/"
+          fi
+          cp "${REL_DIR}/libphoton_ffi.a" "${FFI_STAGE}/lib/"
+          cp README.md "${FFI_STAGE}/"
+          for legal in LICENSE* NOTICE; do
+            if [ -f "${legal}" ]; then
+              cp "${legal}" "${FFI_STAGE}/"
+            fi
+          done
+
+          cat > "${FFI_STAGE}/lib/pkgconfig/photon_ffi.pc" <<EOF
+          prefix=/usr/local
+          exec_prefix=\${prefix}
+          libdir=\${exec_prefix}/lib
+          includedir=\${prefix}/include
+
+          Name: photon_ffi
+          Description: PhotonCrasher C-ABI shared and static library
+          Version: ${VER}
+          Libs: -L\${libdir} -lphoton_ffi
+          Cflags: -I\${includedir}
+          EOF
+
+          # Compile, link, and execute a real C program against the staged C-ABI SDK
+          cat > /tmp/photon_ffi_smoke.c <<'EOF'
+          #include <stdio.h>
+          #include <string.h>
+          #include "photon_ffi.h"
+
+          int main(int argc, char **argv) {
+              if (argc < 2) {
+                  fprintf(stderr, "missing expected version argument\n");
+                  return 1;
+              }
+              char *ver = photon_version();
+              if (!ver || strcmp(ver, argv[1]) != 0) {
+                  fprintf(stderr, "unexpected photon_version: %s (expected %s)\n",
+                          ver ? ver : "(null)", argv[1]);
+                  photon_string_free(ver);
+                  return 1;
+              }
+              photon_string_free(ver);
+
+              char *tok = photon_byte_tokenizer_encode_json("PHOTON");
+              if (!tok || strcmp(tok, "[80,72,79,84,79,78]") != 0) {
+                  fprintf(stderr, "unexpected tokenizer output: %s\n", tok ? tok : "(null)");
+                  photon_string_free(tok);
+                  return 1;
+              }
+              photon_string_free(tok);
+              printf("C-ABI native smoke OK: %s\n", argv[1]);
+              return 0;
+          }
+          EOF
+
+          cc -std=c11 -Wall -Wextra -Werror /tmp/photon_ffi_smoke.c \
+            -I "${FFI_STAGE}/include" \
+            -L "${FFI_STAGE}/lib" \
+            -lphoton_ffi \
+            -Wl,-rpath,"${PWD}/${FFI_STAGE}/lib" \
+            -o /tmp/photon_ffi_smoke
+          /tmp/photon_ffi_smoke "${VER}"
+
+          # Stage and smoke-test Rust CLI
+          cp "${REL_DIR}/photon-cli" "${CLI_STAGE}/"
+          cp README.md "${CLI_STAGE}/"
+          for legal in LICENSE* NOTICE; do
+            if [ -f "${legal}" ]; then
+              cp "${legal}" "${CLI_STAGE}/"
+            fi
+          done
+          "${CLI_STAGE}/photon-cli" --version
+          "${CLI_STAGE}/photon-cli" inspect --preset 600m --seq-len 2048 >/dev/null
+
+          # Create release tarballs (top-level directory preserved)
+          tar -C stage -czf "dist/${FFI_NAME}.tar.gz" "${FFI_NAME}"
+          tar -C stage -czf "dist/${CLI_NAME}.tar.gz" "${CLI_NAME}"
+          ls -lh dist/
+
+      - name: Smoke-test and package C-ABI & CLI (Windows)
+        if: matrix.os == 'windows'
+        shell: pwsh
+        env:
+          VER: ${{ needs.prepare.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $relDir = "target\$env:TARGET\release"
+          $ffiName = "photon-ffi-$env:VER-$env:TARGET"
+          $cliName = "photon-cli-$env:VER-$env:TARGET"
+          $ffiStage = "stage\$ffiName"
+          $cliStage = "stage\$cliName"
+
+          New-Item -ItemType Directory -Force -Path "$ffiStage\include", "$ffiStage\lib", "$cliStage", "dist" | Out-Null
+
+          # Stage C-ABI SDK
+          Copy-Item "crates\photon-ffi\include\photon_ffi.h" "$ffiStage\include\"
+          Copy-Item "$relDir\photon_ffi.dll" "$ffiStage\lib\"
+          Copy-Item "$relDir\photon_ffi.dll.lib" "$ffiStage\lib\"
+          Copy-Item "$relDir\photon_ffi.lib" "$ffiStage\lib\"
+          Copy-Item "README.md" "$ffiStage\"
+          Get-ChildItem -Path "LICENSE*", "NOTICE" -File -ErrorAction SilentlyContinue | Copy-Item -Destination "$ffiStage\"
+
+          # Smoke-test staged C-ABI DLL via Python ctypes
+          $dllPath = (Resolve-Path "$ffiStage\lib\photon_ffi.dll").Path
+          @'
+          import ctypes
+          import json
+          import os
+          import sys
+
+          dll_path = sys.argv[1]
+          expected = os.environ["VER"]
+
+          lib = ctypes.CDLL(dll_path)
+          lib.photon_version.argtypes = []
+          lib.photon_version.restype = ctypes.c_void_p
+          lib.photon_byte_tokenizer_encode_json.argtypes = [ctypes.c_char_p]
+          lib.photon_byte_tokenizer_encode_json.restype = ctypes.c_void_p
+          lib.photon_string_free.argtypes = [ctypes.c_void_p]
+          lib.photon_string_free.restype = None
+
+          vp = lib.photon_version()
+          assert vp, "photon_version returned NULL"
+          ver = ctypes.cast(vp, ctypes.c_char_p).value.decode("utf-8")
+          lib.photon_string_free(vp)
+          assert ver == expected, f"{ver} != {expected}"
+
+          tp = lib.photon_byte_tokenizer_encode_json(b"PHOTON")
+          assert tp, "photon_byte_tokenizer_encode_json returned NULL"
+          ids = json.loads(ctypes.cast(tp, ctypes.c_char_p).value.decode("utf-8"))
+          lib.photon_string_free(tp)
+          assert ids == [80, 72, 79, 84, 79, 78], ids
+          print("Windows C-ABI smoke OK:", ver)
+          '@ | python - $dllPath
+
+          # Stage and smoke-test Rust CLI
+          Copy-Item "$relDir\photon-cli.exe" "$cliStage\"
+          Copy-Item "README.md" "$cliStage\"
+          Get-ChildItem -Path "LICENSE*", "NOTICE" -File -ErrorAction SilentlyContinue | Copy-Item -Destination "$cliStage\"
+          & "$cliStage\photon-cli.exe" --version
+          & "$cliStage\photon-cli.exe" inspect --preset 600m --seq-len 2048 | Out-Null
+
+          # Create release zip archives
+          Compress-Archive -Path "$ffiStage" -DestinationPath "dist\$ffiName.zip" -Force
+          Compress-Archive -Path "$cliStage" -DestinationPath "dist\$cliName.zip" -Force
+          Get-ChildItem dist\
+
+      - name: Upload C-ABI & CLI archives
+        uses: actions/upload-artifact@v6
+        with:
+          name: native-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Assemble & Publish GitHub Release
+    needs:
+      - prepare
+      - wheels-linux
+      - wheels-macos
+      - wheels-windows
+      - sdist
+      - native-artifacts
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v7
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt and verify asset set
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum * | sort -k2 > SHA256SUMS.txt
+          echo "### Release Assets" >> "${GITHUB_STEP_SUMMARY}"
+          echo '```text' >> "${GITHUB_STEP_SUMMARY}"
+          ls -lh >> "${GITHUB_STEP_SUMMARY}"
+          echo '```' >> "${GITHUB_STEP_SUMMARY}"
+          echo "### SHA256SUMS.txt" >> "${GITHUB_STEP_SUMMARY}"
+          echo '```text' >> "${GITHUB_STEP_SUMMARY}"
+          cat SHA256SUMS.txt >> "${GITHUB_STEP_SUMMARY}"
+          echo '```' >> "${GITHUB_STEP_SUMMARY}"
+          cat SHA256SUMS.txt
+
+      - name: Upload assembled dry-run bundle (workflow_dispatch only)
+        if: needs.prepare.outputs.is_release != 'true'
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-bundle-dry-run
+          path: release-assets/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: needs.prepare.outputs.is_release == 'true'
+        uses: softprops/action-gh-release@v3
+        with:
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          body: |
+            ## Release Artifacts
+
+            This release distributes prebuilt CPU binaries directly via GitHub Releases (not published to PyPI):
+
+            - **Python Wheels (`photon_crasher-*.whl`)**: Linux (`x86_64`, `aarch64`, `manylinux_2_28`), macOS (`arm64`, `x86_64`), and Windows (`amd64`) for Python 3.11–3.14.
+            - **Python Source Distribution (`photon_crasher-*.tar.gz`)**: Build from source (for custom targets or `--features cuda`).
+            - **C-ABI SDK (`photon-ffi-*`)**: `include/photon_ffi.h`, shared & static libraries (`lib/`), and `pkg-config` metadata on Linux/macOS.
+            - **Rust CLI (`photon-cli-*`)**: Standalone `photon-cli` executable.
+            - **`SHA256SUMS.txt`**: SHA-256 checksums for all artifacts.
+
+            ### Quick Install (Python Wheel)
+
+            Download the `.whl` matching your OS, CPU architecture, and Python version, then install with `pip` or `uv`:
+
+            ```bash
+            pip install photon_crasher-${{ needs.prepare.outputs.version }}-cp313-cp313-<platform>.whl
+            # or
+            uv pip install photon_crasher-${{ needs.prepare.outputs.version }}-cp313-cp313-<platform>.whl
+            ```
+          files: |
+            release-assets/*.whl
+            release-assets/*.tar.gz
+            release-assets/*.zip
+            release-assets/SHA256SUMS.txt

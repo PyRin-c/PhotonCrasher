@@ -1,0 +1,33 @@
+[build-system]
+requires = ["maturin>=1.8,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "photon-crasher"
+version = "0.1.0"
+description = "Clean-architecture Rust implementation and architectural exploration of Fujitsu's PHOTON (arXiv:2512.20687) with Python bindings via PyO3 + maturin."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.11"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "maturin>=1.8,<2.0",
+    "pytest>=8.0",
+    "ruff>=0.8",
+]
+
+[tool.maturin]
+manifest-path = "crates/photon-python/Cargo.toml"
+python-source = "python"
+module-name = "photon_crasher._photon_crasher"
+features = ["extension-module"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/python"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"

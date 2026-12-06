@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  lint:
+    name: Lint & Header Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.1
+        with:
+          enable-cache: true
+
+      - name: Sync Python dev environment
+        run: uv sync --frozen --no-install-project
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --locked --workspace --exclude photon-python --all-targets -- -D warnings
+
+      - name: Run Ruff lint
+        run: uv run --no-sync ruff check .
+
+      - name: Verify C/C++ FFI header syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '#include "photon_ffi.h"\nint main(void) { return 0; }\n' \
+            | cc -std=c11 -Wall -Wextra -Werror -pedantic -fsyntax-only -I crates/photon-ffi/include -x c -
+          printf '#include "photon_ffi.h"\nint main() { return 0; }\n' \
+            | c++ -std=c++17 -Wall -Wextra -Werror -pedantic -fsyntax-only -I crates/photon-ffi/include -x c++ -
+
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+          - windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.1
+        with:
+          enable-cache: true
+
+      - name: Sync Python dev environment
+        run: uv sync --frozen --no-install-project
+
+      - name: Run Rust unit & integration tests
+        run: cargo test --locked --workspace --exclude photon-python
+
+      - name: Build Rust CLI and C-ABI shared library
+        run: cargo build --locked -p photon-cli -p photon-ffi
+
+      - name: Build and install PyO3 extension (maturin develop)
+        run: uv run --no-sync maturin develop
+
+      - name: Run Python smoke and 3-way parity tests
+        run: uv run --no-sync pytest -v

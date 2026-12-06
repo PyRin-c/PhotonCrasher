@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/photon-domain",
+    "crates/photon-application",
+    "crates/photon-infrastructure",
+    "crates/photon-cli",
+    "crates/photon-python",
+    "crates/photon-ffi",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.88"
+
+[workspace.dependencies]
+photon-domain = { path = "crates/photon-domain" }
+photon-application = { path = "crates/photon-application" }
+photon-infrastructure = { path = "crates/photon-infrastructure" }
+candle-core = "0.9"
+candle-nn = "0.9"
+clap = { version = "4", features = ["derive"] }
+pyo3 = "0.30"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

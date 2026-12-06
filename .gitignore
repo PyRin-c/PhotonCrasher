@@ -1,0 +1,53 @@
+docs_inside/
+
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+
+# Python / maturin / uv
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.pyd
+*.dll
+*.dylib
+build/
+dist/
+wheels/
+*.egg-info/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+python/photon_crasher/_photon_crasher*.pyd
+python/photon_crasher/_photon_crasher*.so
+
+# ML artifacts (weights, checkpoints, logs)
+checkpoints/
+runs/
+wandb/
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.gguf
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# IDE / OS
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db

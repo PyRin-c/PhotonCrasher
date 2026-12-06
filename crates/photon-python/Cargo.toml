@@ -1,0 +1,25 @@
+[package]
+name = "photon-python"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "_photon_crasher"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+cuda = ["photon-infrastructure/cuda"]
+
+[dependencies]
+photon-application = { workspace = true }
+photon-domain = { workspace = true }
+photon-infrastructure = { workspace = true }
+pyo3 = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true
